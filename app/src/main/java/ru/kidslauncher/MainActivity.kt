@@ -1,7 +1,6 @@
 package ru.kidslauncher
 
 import android.content.ContentUris
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -13,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,12 +35,16 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -48,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -56,8 +61,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 
@@ -205,14 +217,8 @@ private fun SectionScreen(section: LauncherSection, onBack: () -> Unit) {
                 emoji = "🧩",
                 message = "Здесь появятся развивающие игры. Их можно будет добавить на следующем этапе.",
             )
-            "Обучение" -> EmptySection(
-                emoji = "📚",
-                message = "Здесь появятся обучающие материалы и занятия.",
-            )
-            "Сказки и музыка" -> EmptySection(
-                emoji = "🎵",
-                message = "Здесь будут сказки и музыка для прослушивания.",
-            )
+            "Обучение" -> EmptySection(emoji = "📚", message = "Здесь появятся обучающие материалы и занятия.")
+            "Сказки и музыка" -> EmptySection(emoji = "🎵", message = "Здесь будут сказки и музыка для прослушивания.")
             "Избранное" -> EmptySection(
                 emoji = "⭐",
                 message = "Пока здесь пусто. Добавленные в избранное материалы появятся в этом разделе.",
@@ -224,10 +230,16 @@ private fun SectionScreen(section: LauncherSection, onBack: () -> Unit) {
 @Composable
 private fun VideoGallery() {
     val context = LocalContext.current
-    var hasPermission by remember { mutableStateOf(hasVideoPermission()) }
+    var hasPermission by remember { mutableStateOf(hasVideoPermission(context)) }
     var videos by remember { mutableStateOf<List<DeviceVideo>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
+    var selectedVideo by remember { mutableStateOf<DeviceVideo?>(null) }
     var playbackError by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = selectedVideo != null) {
+        selectedVideo = null
+        playbackError = false
+    }
 
     val permissionsToRequest = remember {
         when {
@@ -242,7 +254,7 @@ private fun VideoGallery() {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
-        hasPermission = hasVideoPermission()
+        hasPermission = hasVideoPermission(context)
     }
 
     LaunchedEffect(hasPermission) {
@@ -255,25 +267,25 @@ private fun VideoGallery() {
         }
     }
 
-    if (!hasPermission) {
+    if (selectedVideo != null) {
+        VideoPlayerScreen(video = selectedVideo!!, onBack = {
+            selectedVideo = null
+            playbackError = false
+        })
+    } else if (!hasPermission) {
         EmptySection(
             emoji = "🔐",
             message = "Разрешите доступ к видео, чтобы показать мультфильмы, сохранённые на устройстве.",
-            action = {
-                permissionLauncher.launch(permissionsToRequest)
-            },
+            action = { permissionLauncher.launch(permissionsToRequest) },
             actionLabel = "Показать видео",
         )
     } else if (isLoading) {
         EmptySection(emoji = "🔎", message = "Ищем видео на устройстве…")
     } else if (videos.isEmpty()) {
-        EmptySection(
-            emoji = "🎞️",
-            message = "Видео не найдены. Добавьте видеофайлы на устройство — они появятся здесь.",
-        )
+        EmptySection(emoji = "🎞️", message = "Видео не найдены. Добавьте видеофайлы на устройство — они появятся здесь.")
     } else {
         if (playbackError) {
-            Text("Не удалось открыть видео. Попробуйте выбрать другой файл.", color = MaterialTheme.colorScheme.error)
+            Text("Не удалось воспроизвести это видео.", color = MaterialTheme.colorScheme.error)
         }
         Text("Найдено видео: ${videos.size}", color = Color(0xFF68768B), fontSize = 15.sp)
         LazyVerticalGrid(
@@ -285,15 +297,153 @@ private fun VideoGallery() {
         ) {
             items(videos, key = { it.id }) { video ->
                 VideoCard(video = video) {
-                    playbackError = try {
-                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(video.uri, "video/*")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        context.startActivity(intent)
-                        false
-                    } catch (_: Exception) {
-                        true
+                    playbackError = false
+                    selectedVideo = video
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoPlayerScreen(video: DeviceVideo, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val player = remember(video.uri) {
+        ExoPlayer.Builder(context).build().apply {
+            setMediaItem(MediaItem.fromUri(video.uri))
+            prepare()
+            playWhenReady = true
+        }
+    }
+    var controlsVisible by remember { mutableStateOf(true) }
+    var isPlaying by remember { mutableStateOf(true) }
+    var position by remember { mutableLongStateOf(0L) }
+    var duration by remember { mutableLongStateOf(0L) }
+    var volume by remember { mutableFloatStateOf(1f) }
+    var isSeeking by remember { mutableStateOf(false) }
+    var playbackFailed by remember { mutableStateOf(false) }
+
+    BackHandler(onBack = onBack)
+
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                duration = player.duration.coerceAtLeast(0L)
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                playbackFailed = true
+                controlsVisible = true
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+
+    LaunchedEffect(player, isSeeking) {
+        while (true) {
+            if (!isSeeking) {
+                position = player.currentPosition.coerceAtLeast(0L)
+                duration = player.duration.coerceAtLeast(0L)
+            }
+            delay(400)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { viewContext ->
+                PlayerView(viewContext).apply {
+                    useController = false
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    this.player = player
+                }
+            },
+            update = { it.player = player },
+        )
+
+        Box(
+            modifier = Modifier.fillMaxSize().pointerInput(Unit) {
+                detectTapGestures(onTap = { controlsVisible = !controlsVisible })
+            },
+        )
+
+        if (controlsVisible) {
+            Column(
+                modifier = Modifier.fillMaxSize().background(Color(0x55000000)).padding(18.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Button(onClick = onBack, shape = RoundedCornerShape(16.dp)) {
+                        Text("←  Назад к мультфильмам", fontSize = 17.sp)
+                    }
+                    Text(
+                        video.name,
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (playbackFailed) {
+                        Text("Не удалось открыть этот видеофайл.", color = Color.White, fontSize = 16.sp)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(formatDuration(position), color = Color.White, fontSize = 14.sp)
+                        Slider(
+                            value = if (duration > 0) position.toFloat().coerceIn(0f, duration.toFloat()) else 0f,
+                            onValueChange = { value -> isSeeking = true; position = value.toLong() },
+                            onValueChangeFinished = { player.seekTo(position); isSeeking = false },
+                            valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
+                            modifier = Modifier.weight(1f),
+                            enabled = duration > 0,
+                        )
+                        Text(formatDuration(duration), color = Color.White, fontSize = 14.sp)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Button(
+                            onClick = { player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L)) },
+                            shape = CircleShape,
+                        ) { Text("−10 сек", fontSize = 16.sp) }
+                        Spacer(Modifier.size(18.dp))
+                        Button(
+                            onClick = {
+                                if (player.isPlaying) player.pause() else player.play()
+                            },
+                            modifier = Modifier.size(72.dp),
+                            shape = CircleShape,
+                        ) { Text(if (isPlaying) "Ⅱ" else "▶", fontSize = 26.sp) }
+                        Spacer(Modifier.size(18.dp))
+                        Button(
+                            onClick = { player.seekTo((player.currentPosition + 10_000L).coerceAtMost(duration)) },
+                            shape = CircleShape,
+                        ) { Text("+10 сек", fontSize = 16.sp) }
+                        Spacer(Modifier.size(24.dp))
+                        Text("🔈", color = Color.White, fontSize = 22.sp)
+                        Slider(
+                            value = volume,
+                            onValueChange = { volume = it; player.volume = it },
+                            modifier = Modifier.size(width = 140.dp, height = 48.dp),
+                        )
                     }
                 }
             }
@@ -301,7 +451,7 @@ private fun VideoGallery() {
     }
 }
 
-private fun hasVideoPermission(): Boolean {
+private fun hasVideoPermission(context: android.content.Context): Boolean {
     val permissions = when {
         Build.VERSION.SDK_INT >= 34 -> listOf(
             android.Manifest.permission.READ_MEDIA_VIDEO,
@@ -311,11 +461,10 @@ private fun hasVideoPermission(): Boolean {
         else -> listOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
     }
     return permissions.any { permission ->
-        ContextCompat.checkSelfPermission(AppPermissionContextHolder.context, permission) == PackageManager.PERMISSION_GRANTED
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
     }
 }
 
-/** A device video entry backed by the Android MediaStore. */
 private data class DeviceVideo(val id: Long, val name: String, val durationMs: Long, val uri: Uri)
 
 private fun queryDeviceVideos(context: android.content.Context): List<DeviceVideo> {
@@ -341,12 +490,7 @@ private fun queryDeviceVideos(context: android.content.Context): List<DeviceVide
             val id = cursor.getLong(idColumn)
             val name = cursor.getString(nameColumn)?.takeIf(String::isNotBlank) ?: "Видео"
             val duration = cursor.getLong(durationColumn)
-            videos += DeviceVideo(
-                id = id,
-                name = name,
-                durationMs = duration,
-                uri = ContentUris.withAppendedId(collection, id),
-            )
+            videos += DeviceVideo(id, name, duration, ContentUris.withAppendedId(collection, id))
         }
     }
     return videos
@@ -369,14 +513,13 @@ private fun VideoCard(video: DeviceVideo, onClick: () -> Unit) {
                 Box(
                     modifier = Modifier.size(58.dp).background(Color.White.copy(alpha = 0.88f), CircleShape),
                     contentAlignment = Alignment.Center,
-                ) {
-                    Text("▶", color = Color(0xFFEF8E38), fontSize = 27.sp)
-                }
+                ) { Text("▶", color = Color(0xFFEF8E38), fontSize = 27.sp) }
                 if (video.durationMs > 0) {
                     Text(
                         formatDuration(video.durationMs),
                         modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp)
-                            .background(Color(0x99000000), RoundedCornerShape(10.dp)).padding(horizontal = 9.dp, vertical = 4.dp),
+                            .background(Color(0x99000000), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
                         color = Color.White,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -397,7 +540,7 @@ private fun VideoCard(video: DeviceVideo, onClick: () -> Unit) {
 }
 
 private fun formatDuration(durationMs: Long): String {
-    val totalSeconds = durationMs / 1000
+    val totalSeconds = durationMs.coerceAtLeast(0L) / 1000
     val hours = totalSeconds / 3600
     val minutes = (totalSeconds % 3600) / 60
     val seconds = totalSeconds % 60
@@ -426,9 +569,7 @@ private fun EmptySection(
                 Text(emoji, fontSize = 54.sp)
                 Text(message, color = Ink, fontSize = 19.sp, textAlign = TextAlign.Center)
                 if (action != null && actionLabel != null) {
-                    Button(onClick = action, shape = RoundedCornerShape(18.dp)) {
-                        Text(actionLabel, fontSize = 18.sp)
-                    }
+                    Button(onClick = action, shape = RoundedCornerShape(18.dp)) { Text(actionLabel, fontSize = 18.sp) }
                 }
             }
         }
@@ -452,9 +593,7 @@ private fun SectionCard(section: LauncherSection, modifier: Modifier, onClick: (
             Box(
                 modifier = Modifier.size(58.dp).background(Color.White.copy(alpha = 0.72f), CircleShape),
                 contentAlignment = Alignment.Center,
-            ) {
-                Text(section.emoji, fontSize = 31.sp)
-            }
+            ) { Text(section.emoji, fontSize = 31.sp) }
             Spacer(Modifier.height(8.dp))
             Text(
                 section.title,
