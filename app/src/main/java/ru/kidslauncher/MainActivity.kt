@@ -1,8 +1,17 @@
 package ru.kidslauncher
 
+import android.content.ContentUris
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,13 +23,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
@@ -29,6 +39,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,12 +48,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 
 private val Sky = Color(0xFFEAF7FF)
@@ -81,11 +97,7 @@ private fun String.sha256(): String = MessageDigest.getInstance("SHA-256")
     .digest(toByteArray())
     .joinToString("") { "%02x".format(it) }
 
-private data class LauncherSection(
-    val title: String,
-    val emoji: String,
-    val color: Color,
-)
+private data class LauncherSection(val title: String, val emoji: String, val color: Color)
 
 private val sections = listOf(
     LauncherSection("Мультфильмы", "🎬", Color(0xFFFFD166)),
@@ -106,6 +118,34 @@ private fun KidsHome(
     var showParentDialog by rememberSaveable { mutableStateOf(false) }
     var parentUnlocked by rememberSaveable { mutableStateOf(false) }
 
+    BackHandler(enabled = selectedSection != null) { selectedSection = null }
+
+    if (selectedSection == null) {
+        HomeScreen(onSectionClick = { section ->
+            if (section.title == "Родителям") showParentDialog = true
+            else selectedSection = section
+        })
+    } else {
+        SectionScreen(section = selectedSection!!, onBack = { selectedSection = null })
+    }
+
+    if (showParentDialog) {
+        ParentPinDialog(
+            hasPin = pinHash() != null,
+            unlocked = parentUnlocked,
+            isPinCorrect = isPinCorrect,
+            onSavePin = savePin,
+            onUnlock = { parentUnlocked = true },
+            onDismiss = {
+                showParentDialog = false
+                parentUnlocked = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun HomeScreen(onSectionClick: (LauncherSection) -> Unit) {
     Column(
         modifier = Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -122,7 +162,6 @@ private fun KidsHome(
             Text("🌈", fontSize = 42.sp)
         }
 
-        // The large cards are intentionally arranged in two rows for landscape touch screens.
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             sections.chunked(3).forEach { rowSections ->
                 Row(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -130,10 +169,7 @@ private fun KidsHome(
                         SectionCard(
                             section = section,
                             modifier = Modifier.weight(1f).fillMaxSize(),
-                            onClick = {
-                                if (section.title == "Родителям") showParentDialog = true
-                                else selectedSection = section
-                            },
+                            onClick = { onSectionClick(section) },
                         )
                     }
                 }
@@ -148,34 +184,254 @@ private fun KidsHome(
             fontSize = 14.sp,
         )
     }
+}
 
-    selectedSection?.let { section ->
-        AlertDialog(
-            onDismissRequest = { selectedSection = null },
-            title = { Text("${section.emoji}  ${section.title}") },
-            text = {
-                Text(
-                    if (section.title == "Избранное") "Здесь будут собраны любимые материалы ребёнка."
-                    else "Раздел готовится. Скоро здесь появится много интересного!",
-                )
-            },
-            confirmButton = { TextButton(onClick = { selectedSection = null }) { Text("Понятно") } },
-            containerColor = Color.White,
-        )
+@Composable
+private fun SectionScreen(section: LauncherSection, onBack: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Button(onClick = onBack, shape = RoundedCornerShape(18.dp)) {
+                Text("←  На главную", fontSize = 18.sp)
+            }
+            Text("${section.emoji}  ${section.title}", color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Bold)
+        }
+
+        when (section.title) {
+            "Мультфильмы" -> VideoGallery()
+            "Развивающие игры" -> EmptySection(
+                emoji = "🧩",
+                message = "Здесь появятся развивающие игры. Их можно будет добавить на следующем этапе.",
+            )
+            "Обучение" -> EmptySection(
+                emoji = "📚",
+                message = "Здесь появятся обучающие материалы и занятия.",
+            )
+            "Сказки и музыка" -> EmptySection(
+                emoji = "🎵",
+                message = "Здесь будут сказки и музыка для прослушивания.",
+            )
+            "Избранное" -> EmptySection(
+                emoji = "⭐",
+                message = "Пока здесь пусто. Добавленные в избранное материалы появятся в этом разделе.",
+            )
+        }
+    }
+}
+
+@Composable
+private fun VideoGallery() {
+    val context = LocalContext.current
+    var hasPermission by remember { mutableStateOf(hasVideoPermission()) }
+    var videos by remember { mutableStateOf<List<DeviceVideo>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(false) }
+    var playbackError by remember { mutableStateOf(false) }
+
+    val permissionsToRequest = remember {
+        when {
+            Build.VERSION.SDK_INT >= 34 -> arrayOf(
+                android.Manifest.permission.READ_MEDIA_VIDEO,
+                android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            )
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(android.Manifest.permission.READ_MEDIA_VIDEO)
+            else -> arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        hasPermission = hasVideoPermission()
     }
 
-    if (showParentDialog) {
-        ParentPinDialog(
-            hasPin = pinHash() != null,
-            unlocked = parentUnlocked,
-            isPinCorrect = isPinCorrect,
-            onSavePin = savePin,
-            onUnlock = { parentUnlocked = true },
-            onDismiss = {
-                showParentDialog = false
-                parentUnlocked = false
+    LaunchedEffect(hasPermission) {
+        if (hasPermission) {
+            isLoading = true
+            videos = withContext(Dispatchers.IO) { queryDeviceVideos(context) }
+            isLoading = false
+        } else {
+            videos = emptyList()
+        }
+    }
+
+    if (!hasPermission) {
+        EmptySection(
+            emoji = "🔐",
+            message = "Разрешите доступ к видео, чтобы показать мультфильмы, сохранённые на устройстве.",
+            action = {
+                permissionLauncher.launch(permissionsToRequest)
             },
+            actionLabel = "Показать видео",
         )
+    } else if (isLoading) {
+        EmptySection(emoji = "🔎", message = "Ищем видео на устройстве…")
+    } else if (videos.isEmpty()) {
+        EmptySection(
+            emoji = "🎞️",
+            message = "Видео не найдены. Добавьте видеофайлы на устройство — они появятся здесь.",
+        )
+    } else {
+        if (playbackError) {
+            Text("Не удалось открыть видео. Попробуйте выбрать другой файл.", color = MaterialTheme.colorScheme.error)
+        }
+        Text("Найдено видео: ${videos.size}", color = Color(0xFF68768B), fontSize = 15.sp)
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 220.dp),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            items(videos, key = { it.id }) { video ->
+                VideoCard(video = video) {
+                    playbackError = try {
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(video.uri, "video/*")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(intent)
+                        false
+                    } catch (_: Exception) {
+                        true
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun hasVideoPermission(): Boolean {
+    val permissions = when {
+        Build.VERSION.SDK_INT >= 34 -> listOf(
+            android.Manifest.permission.READ_MEDIA_VIDEO,
+            android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+        )
+        Build.VERSION.SDK_INT >= 33 -> listOf(android.Manifest.permission.READ_MEDIA_VIDEO)
+        else -> listOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+    return permissions.any { permission ->
+        ContextCompat.checkSelfPermission(AppPermissionContextHolder.context, permission) == PackageManager.PERMISSION_GRANTED
+    }
+}
+
+/** A device video entry backed by the Android MediaStore. */
+private data class DeviceVideo(val id: Long, val name: String, val durationMs: Long, val uri: Uri)
+
+private fun queryDeviceVideos(context: android.content.Context): List<DeviceVideo> {
+    val videos = mutableListOf<DeviceVideo>()
+    val collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+    val projection = arrayOf(
+        MediaStore.Video.Media._ID,
+        MediaStore.Video.Media.DISPLAY_NAME,
+        MediaStore.Video.Media.DURATION,
+    )
+
+    context.contentResolver.query(
+        collection,
+        projection,
+        null,
+        null,
+        "${MediaStore.Video.Media.DISPLAY_NAME} COLLATE NOCASE ASC",
+    )?.use { cursor ->
+        val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+        val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+        val durationColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+        while (cursor.moveToNext()) {
+            val id = cursor.getLong(idColumn)
+            val name = cursor.getString(nameColumn)?.takeIf(String::isNotBlank) ?: "Видео"
+            val duration = cursor.getLong(durationColumn)
+            videos += DeviceVideo(
+                id = id,
+                name = name,
+                durationMs = duration,
+                uri = ContentUris.withAppendedId(collection, id),
+            )
+        }
+    }
+    return videos
+}
+
+@Composable
+private fun VideoCard(video: DeviceVideo, onClick: () -> Unit) {
+    Card(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth().height(205.dp),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
+    ) {
+        Column {
+            Box(
+                modifier = Modifier.fillMaxWidth().weight(1f).background(Color(0xFFFFE7A8)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier.size(58.dp).background(Color.White.copy(alpha = 0.88f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("▶", color = Color(0xFFEF8E38), fontSize = 27.sp)
+                }
+                if (video.durationMs > 0) {
+                    Text(
+                        formatDuration(video.durationMs),
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp)
+                            .background(Color(0x99000000), RoundedCornerShape(10.dp)).padding(horizontal = 9.dp, vertical = 4.dp),
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            Text(
+                video.name,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                color = Ink,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+private fun formatDuration(durationMs: Long): String {
+    val totalSeconds = durationMs / 1000
+    val hours = totalSeconds / 3600
+    val minutes = (totalSeconds % 3600) / 60
+    val seconds = totalSeconds % 60
+    return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, seconds)
+    else "%d:%02d".format(minutes, seconds)
+}
+
+@Composable
+private fun EmptySection(
+    emoji: String,
+    message: String,
+    actionLabel: String? = null,
+    action: (() -> Unit)? = null,
+) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Card(
+            modifier = Modifier.fillMaxWidth(0.82f),
+            shape = RoundedCornerShape(28.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(emoji, fontSize = 54.sp)
+                Text(message, color = Ink, fontSize = 19.sp, textAlign = TextAlign.Center)
+                if (action != null && actionLabel != null) {
+                    Button(onClick = action, shape = RoundedCornerShape(18.dp)) {
+                        Text(actionLabel, fontSize = 18.sp)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -237,10 +493,7 @@ private fun ParentPinDialog(
                     Text(if (configured) "Введите четырёхзначный код для доступа." else "Придумайте код из 4 цифр. Он будет нужен для входа в этот раздел.")
                     OutlinedTextField(
                         value = pin,
-                        onValueChange = { value ->
-                            pin = value.filter(Char::isDigit).take(4)
-                            error = null
-                        },
+                        onValueChange = { value -> pin = value.filter(Char::isDigit).take(4); error = null },
                         label = { Text("PIN-код") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
